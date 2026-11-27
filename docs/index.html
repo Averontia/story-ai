@@ -951,7 +951,7 @@ progress[hidden] { display: none; }
   // Drop sentences the model copied from earlier parts, and any closing line that talks to the reader.
   function normSent(s) { return s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim(); }
   function sentencesOf(p) { return p.match(/[^.!?…]+(?:[.!?…]+["'”’)]*|$)/g) || [p]; }
-  function dropRepeats(paragraphs) {
+  function dropRepeats(paragraphs, keep) {
     const seen = new Set(), grams = new Set();
     story.turns.forEach((t) => t.paragraphs.forEach((p) => sentencesOf(p).forEach((s) => {
       const n = normSent(s); if (n.length > 20) seen.add(n);
@@ -962,6 +962,7 @@ progress[hidden] { display: none; }
       const n = normSent(s); if (!n) return false;
       total++;
       if (/\b(your turn|you decide|what happens next|what will (he|she|they|you) do|choose (whether|between)|the choice is yours)\b/i.test(s)) return false;
+      if (keep && keep.has(n)) { kept++; return true; }   // facts the app worked out itself (travel time, what was tried)
       if (isRefusal(s)) return false;
       if (n.length > 20 && seen.has(n)) return false;
       const w = n.split(" ");
@@ -1190,8 +1191,318 @@ progress[hidden] { display: none; }
     return s;
   }
 
+  // ---------- writing with Story AI's own model (made from scratch) ----------
+  // The own model can only continue text; it can't follow instructions or fill in records. So, like a game's
+  // code handing lines to its characters, the page does the thinking around it: it fills a short "card" from the
+  // Characters page and the Map (the same kind of card the model learned from), turns the reader's direction
+  // into the first sentence of the part, works out travel time from the map, keeps looks consistent with the
+  // records, and updates the records itself afterwards.
+  const OWN_STOP = new Set("a an the and or but if then than so of to in on at by for with from into onto over under up down out off about as is was were be been being are am do does did have has had having he she it they we i you me him her them us my your his its our their this that these those there here what which who whom whose when where why how not no yes all any some each every just very too also still even only now again ever never always would could should will shall may might must can cant can't don't didn't won't wasn't weren't isn't aren't couldn't wouldn't shouldn't i'm i'd i'll i've you're you'd you'll he's she's it's they're we're that's there's what's let's like one two get got go went going gone come came back said says say told asked looked look see saw seen know knew think thought felt feel made make way thing things time really well oh yeah okay ok much many more most other another such own same them before after while because through around".split(" "));
+  function ownKeywords(s, n) {
+    const out = [], seen = new Set();
+    for (const w of String(s || "").match(/[A-Za-z][A-Za-z'-]{2,}/g) || []) {
+      const lw = w.toLowerCase();
+      if (OWN_STOP.has(lw) || seen.has(lw)) continue;
+      seen.add(lw); out.push(w);
+      if (out.length >= n) break;
+    }
+    return out;
+  }
+  // The story text only, newest last: the way the model saw stories while it learned.
+  function ownStoryText(maxChars) {
+    const paras = [];
+    story.turns.forEach((t) => t.paragraphs.forEach((p) => paras.push(p)));
+    let out = "";
+    for (let i = paras.length - 1; i >= 0; i--) {
+      const next = paras[i] + (out ? "\n\n" + out : "");
+      if (next.length > maxChars) { if (!out) out = paras[i].slice(-maxChars).replace(/^[^.!?]*[.!?]["'”’)]*\s*/, ""); break; }
+      out = next;
+    }
+    return out;
+  }
+  function pronounsOf(c) {
+    const sex = c && c.sex;
+    return sex === "female" ? { sub: "she", obj: "her", pos: "her", self: "herself", own: "hers", be: "was" }
+      : sex === "male" ? { sub: "he", obj: "him", pos: "his", self: "himself", own: "his", be: "was" }
+      : { sub: "they", obj: "them", pos: "their", self: "themselves", own: "theirs", be: "were" };
+  }
+  const LOOK_NOUNS = "hair|eyes|beard|face|skin|scar|scars|freckles|tattoo|tattoos|smile|voice|hands";
+  const WEAR_NOUNS = "coat|jacket|dress|hat|glasses|uniform|armou?r|boots|cloak|robe|suit|shirt|cap|helmet|mask|gown|hoodie|jeans";
+  // A few words about a character for the card, e.g. "auburn hair, nurse".
+  function ownDescribe(c) {
+    const short = (s) => { s = String(s || "").trim().replace(/[.]+$/, "").replace(/^(the|a|an) /i, ""); return s && s.split(/\s+/).length <= 4 ? s.toLowerCase() : ""; };
+    const bits = String(c.looks || "").split(/[,;]|\band\b|\bwith\b/).map(short).filter(Boolean).slice(0, 2);
+    if (short(c.role)) bits.push(short(c.role));
+    if (bits.length < 3 && short(c.outfit)) bits.push(short(c.outfit));
+    return bits.slice(0, 3);
+  }
+  function ownPeople(focus) {
+    const list = story.characters.filter((c) => c.name && c.name.trim()), out = [], mc = mainChar();
+    if (mc) out.push(mc);
+    list.forEach((c) => { if (!out.includes(c) && nameIn(c.name, focus)) out.push(c); });
+    if (!list.length) premiseNames().forEach((n) => out.push({ name: n }));
+    return out.slice(0, 4);
+  }
+  function ownCard(direction, plan) {
+    const lines = [];
+    const prem = [story.premise, story.style].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, 300);
+    if (prem) lines.push("Prompt: " + prem);
+    lines.push("Rating: " + rating().name);
+    const ppl = ownPeople((direction || "") + " " + (plan.opening || "") + " " + ownStoryText(1500));
+    if (ppl.length) lines.push("People: " + ppl.map((c) => { const d = ownDescribe(c); return c.name.trim() + (d.length ? " (" + d.join(", ") + ")" : ""); }).join("; "));
+    const place = plan.place || (story.scene && story.scene.where) || "";
+    if (place) lines.push("Place: " + place);
+    if (plan.keywords.length) lines.push("Next: " + plan.keywords.join(", "));
+    if (!story.turns.length) lines.push("Begins: yes");
+    return lines.join("\n");
+  }
+
+  // The reader's direction as the first sentence of the part: "I pick up the rock and throw it at the door"
+  // -> "Ashley picked up the rock and threw it at the door." When unsure, it gives up (returns "") rather than
+  // write something wrong; the direction's key words still go on the card.
+  const IRREGULAR = { be: "was", am: "was", is: "was", are: "were", have: "had", has: "had", do: "did", go: "went", come: "came", get: "got", make: "made", take: "took", see: "saw", say: "said", tell: "told", give: "gave", find: "found", think: "thought", know: "knew", leave: "left", feel: "felt", bring: "brought", buy: "bought", run: "ran", throw: "threw", hold: "held", stand: "stood", sit: "sat", fall: "fell", hit: "hit", put: "put", cut: "cut", shut: "shut", let: "let", set: "set", read: "read", fight: "fought", catch: "caught", swim: "swam", drink: "drank", eat: "ate", begin: "began", break: "broke", choose: "chose", drive: "drove", ride: "rode", write: "wrote", speak: "spoke", steal: "stole", wake: "woke", wear: "wore", tear: "tore", swear: "swore", draw: "drew", fly: "flew", grow: "grew", blow: "blew", shoot: "shot", sleep: "slept", keep: "kept", sweep: "swept", creep: "crept", lead: "led", feed: "fed", meet: "met", send: "sent", spend: "spent", build: "built", bend: "bent", lose: "lost", hear: "heard", sell: "sold", hang: "hung", dig: "dug", stick: "stuck", strike: "struck", swing: "swung", sing: "sang", sink: "sank", win: "won", spin: "spun", hide: "hid", bite: "bit", slide: "slid", light: "lit", rise: "rose", shake: "shook", forget: "forgot", forgive: "forgave", freeze: "froze", become: "became", lay: "laid", pay: "paid", seek: "sought", flee: "fled", quit: "quit", spit: "spat", burst: "burst", bleed: "bled", kneel: "knelt", leap: "leapt", lend: "lent", understand: "understood", overhear: "overheard", teach: "taught", wind: "wound" };
+  const VERBS = new Set("walk open close pull push kick punch jump look turn call shout yell scream whisper ask answer reach grab drop climb crawl follow attack kill stab check search wait listen watch try use pick kiss hug knock enter return decide start stop smash carry drag lift move rush dash sneak help save pray laugh cry smile nod shrug point aim stay touch wash clean fix lock unlock pour kneel bow wave chase pass reply beg plead order offer accept refuse agree argue warn threaten trick hunt track trap shove slam slap squeeze twist tie untie wrap toss hurl slash block dodge duck roll crouch hop skip stomp march wander explore investigate examine inspect taste smell sniff glance stare peek peer gaze notice ignore remember learn prepare pack collect gather borrow crash flip tumble trip slip stumble land escape retreat charge rescue protect defend heal bandage reveal deliver rob loot raid destroy wreck ignite blast explode murder strangle choke poison drown cure comfort calm grip clutch release free pick shoot jump hurry race sprint jog limp stagger lean rest sigh groan gasp grin frown wink blink cough sneeze breathe swallow chew bite growl snarl hiss bark howl knock tap scratch rub stroke punch tackle wrestle grapple strangle kneel crouch hide pray beg apologize thank greet introduce invite follow lead guide carry haul load unload open close lock unlock enter exit leave arrive approach circle surround corner ambush sneak creep tiptoe flicker glow buzz hum creak rattle shatter crack collapse burn fade vanish appear disappear explode love hate want need like hope fear wonder realize remember believe".split(" "));
+  const DOUBLE = /^(stop|grab|drop|drag|slam|nod|shrug|step|trip|hug|rob|tap|pat|rub|plan|beg|jog|pin|pop|slip|snap|trap|wrap|chop|hop|skip|stab|grip|flip|rip|tip|whip|zip|spot|dip|sip|stir|scrub|sob|jab|dab|ban|chat|pet|grin|wink|nab)$/;
+  function pastOf(v) {
+    if (IRREGULAR[v]) return IRREGULAR[v];
+    if (/e$/.test(v)) return v + "d";
+    if (/[^aeiou]y$/.test(v)) return v.slice(0, -1) + "ied";
+    if (DOUBLE.test(v)) return v + v.slice(-1) + "ed";
+    return v + "ed";
+  }
+  function baseOf(w) {   // "throws" -> "throw", "tries" -> "try", "goes" -> "go"
+    const l = String(w || "").toLowerCase();
+    const ok = (x) => IRREGULAR[x] || VERBS.has(x);
+    if (ok(l)) return l;
+    if (/ies$/.test(l) && ok(l.slice(0, -3) + "y")) return l.slice(0, -3) + "y";
+    if (/es$/.test(l) && ok(l.slice(0, -2))) return l.slice(0, -2);
+    if (/s$/.test(l) && ok(l.slice(0, -1))) return l.slice(0, -1);
+    return null;
+  }
+  function toPastSentence(dir, mc) {
+    let s = String(dir || "").trim().replace(/\s+/g, " ").replace(/[.!]+$/, "");
+    if (!s || s.length > 220 || /\?/.test(s)) return "";
+    const name = mc ? mc.name.trim() : "", P = pronounsOf(mc);
+    const words = s.split(" "), low = (w) => w.toLowerCase().replace(/[^a-z']/g, "");
+    let kind = "", converted = 0, expectVerb = true, maybeVerb = false;
+    if (/^i$/i.test(words[0])) { if (!name) return ""; words[0] = name; kind = "one"; }
+    else if (/^i'm$/i.test(words[0])) { if (!name) return ""; words[0] = name + " " + P.be; kind = "one"; converted = 1; expectVerb = false; }
+    else if (/^we$/i.test(words[0])) { words[0] = name ? name + " and the others" : "They"; kind = "many"; }
+    else if (baseOf(low(words[0])) && !/^(the|a|an)$/i.test(words[0])) { if (!name) return ""; words.unshift(name); kind = "one"; }   // "Pick up the rock"
+    else if (/^(he|she|they)$/i.test(words[0]) || story.characters.some((c) => firstName(c.name).toLowerCase() === low(words[0]))) kind = /^they$/i.test(words[0]) ? "many" : "one";
+    else if (/^(the|a|an)$/i.test(words[0])) kind = "thing";   // "The door opens"
+    if (!kind) return "";
+    for (let i = 1; i < words.length; i++) {
+      const raw = words[i], lw = low(raw), tail = (raw.match(/[^A-Za-z']*$/) || [""])[0];
+      const swap = { i: P.sub, me: P.obj, my: P.pos, myself: P.self, mine: P.own, we: "they", us: "them", our: "their", ours: "theirs" }[lw];
+      if (swap) { words[i] = swap + tail; if (lw === "i" || lw === "we") maybeVerb = true; continue; }
+      if (lw === "i'm") { words[i] = P.sub + " " + P.be + tail; continue; }
+      if (!expectVerb && /^(he|she|they|it)$/.test(lw)) { maybeVerb = true; continue; }   // "what he is" -> "what he was"
+      const b = baseOf(lw);
+      if (expectVerb) {
+        if (kind === "thing" && i === 1) continue;   // "The lights flicker": the word after "the" is the thing itself
+        if (!b && /ly$/.test(lw)) continue;   // "slowly", "quietly"
+        if (b) {
+          let past = pastOf(b);
+          if (past === "was" && kind === "many") past = "were";
+          words[i] = past + tail; converted++; expectVerb = false; continue;
+        }
+        if (kind === "thing" && i <= 4) continue;   // still in "the old wooden door"
+        return "";
+      }
+      if (lw === "and" || lw === "then" || lw === "but") { maybeVerb = true; continue; }
+      if ((maybeVerb || /,$/.test(words[i - 1])) && b) {
+        let past = pastOf(b);
+        if (past === "was" && /^(they|them)$/i.test(words[i - 1])) past = "were";
+        words[i] = past + tail; converted++;
+      }
+      maybeVerb = false;
+    }
+    if (!converted) return "";
+    s = words.join(" ");
+    return s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?…"”]$/.test(s) ? "" : ".");
+  }
+  // A trip on the map, told the way a game would: distance and time worked out, not guessed.
+  function travelSentence(mc, a, b, direction) {
+    const t = trip(a, b), km = t.km;
+    if (km < 0.05) return "";
+    const world = (story.premise + " " + ownStoryText(3000)).toLowerCase();
+    const modern = /\b(car|cars|truck|drive|drove|driving|phone|bus|train|highway|prom|police|gun|apartment|taxi|subway|hospital|nurse|doctor|patient|office|computer|tv|television|internet|radio|cafe|coffee|motel|hotel|school|college)\b/.test(world);
+    const horse = /\b(horse|horses|ride|riding|cart|wagon|carriage)\b/.test(world) || !modern;
+    const said = String(direction || "").toLowerCase();   // the reader's own word for how wins
+    const how = /\b(walk|walks|hike|hikes|run|runs|jog|on foot|sneak|sneaks|limp|limps)\b/.test(said) ? "foot"
+      : /\b(drive|drives|car|truck|taxi|bus)\b/.test(said) ? "car" : /\b(ride|rides|horse|gallop)\b/.test(said) ? "horse"
+      : modern && km > 3 ? "car" : !modern && horse && km > 8 ? "horse" : "foot";
+    const who = mc ? mc.name.trim() : "They", P = pronounsOf(mc);
+    const mi = km / 1.609;
+    const dist = km < 0.8 ? Math.max(50, Math.round(km * 3281 / 50) * 50) + " feet" : (mi < 10 ? Math.round(mi * 2) / 2 : Math.round(mi)) + " miles";
+    let verb, h;
+    if (how === "car") { verb = "drove to"; h = km / (km < 15 ? 35 : 70); }
+    else if (how === "horse") { verb = "rode to"; h = km / 12; }
+    else if (/\b(run|runs|jog)\b/.test(said)) { verb = "ran to"; h = km / 9; }
+    else { verb = km > 2 ? "set off on foot for" : "walked to"; h = km / 5; }
+    const time = fmtTime(h, verb === "drove to" ? 0 : 9).replace(/\s*\(.*\)$/, "");
+    let s = who + " " + verb + " " + b.name + ", about " + dist + " away. It took " + P.obj + " " + time + ".";
+    const seq = t.seq.filter((x, i) => (x !== "plains" || t.seq.length > 1) && t.seq.indexOf(x) === i).slice(0, 3);
+    if (seq.length) s += " The way led through " + seq.map((x) => (x === "water" && t.byRoad ? "a bridge over water" : BIOME_WORDS[x] || x)).join(", then ") + ".";
+    return s;
+  }
+  function ownPlan(direction) {
+    const plan = { opening: "", keywords: [], outcome: "", place: "", travel: null };
+    const d = String(direction || "").trim();
+    if (!d) return plan;
+    const mc = mainChar();
+    const here = mapPlace(story.scene && story.scene.where), dest = placesIn(d).find((p) => p !== here);
+    const forced = forcedVerdict(d);
+    if (here && dest && /\b(go|goes|went|walk|walks|run|runs|drive|drives|ride|rides|head|heads|travel|travels|return|returns|leave|leaves|set off|hike|sail|fly|flies|make (my|his|her|their|our) way|back to|over to|out to|off to)\b/i.test(d)) {
+      plan.travel = { from: here, to: dest }; plan.place = dest.name;
+      plan.opening = travelSentence(mc, here, dest, d);
+    } else if (forced === "refused") {
+      plan.opening = (mc ? mc.name.trim() : "They") + " tried, with everything " + pronounsOf(mc).sub + " had, but of course nothing happened.";
+    } else plan.opening = toPastSentence(d, mc);
+    plan.keywords = forced === "refused" ? [] : ownKeywords(d, 5);
+    plan.outcome = (plan.opening || d).slice(0, 300);
+    return plan;
+  }
+  // The records win: if the writing gives Ashley black hair but her record says auburn, the text is corrected.
+  function ownEnforceLooks(paragraphs) {
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    story.characters.forEach((c) => {
+      const f = firstName(c.name);
+      if (f.length < 3 || !c.looks) return;
+      (String(c.looks).match(new RegExp("((?:[a-z-]+ ){1,2})(" + LOOK_NOUNS + ")\\b", "gi")) || []).forEach((phrase) => {
+        const noun = phrase.trim().split(/\s+/).pop().toLowerCase();
+        const re = new RegExp("(\\b" + esc(f) + "\\b(?:'s|[^.!?\\n]{0,50}?\\b(?:her|his|their)) )((?:[a-z-]+ ){1,2})(" + noun + ")\\b", "gi");
+        paragraphs = paragraphs.map((p) => p.replace(re, (m, pre, adj) => pre + phrase.trim().toLowerCase().replace(new RegExp(noun + "$"), "") + noun));
+      });
+    });
+    return paragraphs;
+  }
+  // After a part: the page updates the records itself, from what the text says.
+  const OWN_SKIP = new Set("Then Now Just So Yes No Oh Well Okay Sir Madam Miss Mister Lord Lady God Hell Heaven Nothing Everything Everyone Someone Something Nobody Maybe Perhaps Still Even Not Every Each Some All Any Today Tomorrow Tonight Please Thanks Sorry Hello Hey Good Great Why What Who How Where When Let Get Go Come Look See Wait Stop Run Listen Damn Shit Fuck Christ Jesus Father Mother Mom Dad Captain King Queen Doctor Officer Detective Sergeant Agent".split(" "));
+  function ownNotes(turn, plan) {
+    const text = turn.paragraphs.join("\n\n"), part = story.turns.indexOf(turn) + 1;
+    const placeNames = new Set(story.places.map((p) => stripThe(p.name)));
+    // new people: capitalised words used mid-sentence that keep coming up or speak
+    const counts = {};
+    for (const m of text.matchAll(/\b([A-Z][a-z]{2,13})\b/g)) {
+      const w = m[1];
+      if (NOT_NAMES.test(w) || OWN_SKIP.has(w) || placeNames.has(w.toLowerCase())) continue;
+      const k = counts[w] = counts[w] || { n: 0, mid: 0, talks: 0 };
+      k.n++;
+      if (/[a-z,;] $/.test(text.slice(Math.max(0, m.index - 2), m.index))) k.mid++;
+      if (new RegExp("\\b(said|asked|replied|shouted|whispered|yelled|muttered|called)\\s+" + w + "\\b|\\b" + w + "\\s+(said|asked|replied|shouted|whispered|yelled|muttered|called)\\b").test(text)) k.talks = 1;
+    }
+    const known = (w) => story.characters.some((c) => c.name.split(/\s+/).some((x) => x.toLowerCase() === w.toLowerCase()));
+    let added = 0;
+    Object.keys(counts).filter((w) => counts[w].mid && (counts[w].n >= 2 || counts[w].talks) && !new RegExp("\\b" + w.toLowerCase() + "\\b").test(text) && !known(w))
+      .forEach((w) => { if (added++ < 2) story.characters.push({ name: w, details: "", changed: {}, fresh: true }); });
+    if (!story.turns.indexOf(turn)) premiseNames().forEach((n) => { if (!known(n)) story.characters.push({ name: n, details: "", changed: {}, fresh: true }); });   // the premise's people are in the story from the start
+    // looks and clothes the text mentions; for looks the record wins (see ownEnforceLooks), clothes can change
+    story.characters.forEach((c) => {
+      const f = firstName(c.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (f.length < 3) return;
+      const pats = [new RegExp("\\b" + f + "'s ((?:[a-z-]+ ){1,2}(" + LOOK_NOUNS + "|" + WEAR_NOUNS + "))\\b", "g"),
+        new RegExp("\\b" + f + "\\b[^.!?\\n]{0,50}?\\b(?:her|his|their) ((?:[a-z-]+ ){1,2}(" + LOOK_NOUNS + "|" + WEAR_NOUNS + "))\\b", "g")];
+      pats.forEach((re) => { for (const m of text.matchAll(re)) {
+        const phrase = m[1].toLowerCase(), noun = m[2].toLowerCase();
+        if (new RegExp("^(" + WEAR_NOUNS + ")$").test(noun)) { if (!String(c.outfit || "").toLowerCase().includes(phrase)) { if (c.outfit) (c.changed = c.changed || {}).outfit = part; c.outfit = phrase; c.fresh = true; } }
+        else if (!new RegExp("\\b" + noun + "\\b", "i").test(c.looks || "") && String(c.looks || "").length < 120) { c.looks = c.looks ? c.looks + ", " + phrase : phrase; c.fresh = true; }
+      } });
+    });
+    // where everyone is
+    const mc = mainChar(), s = Object.assign({ who: mc ? mc.name : "", where: "", came_from: "", heading_to: "", present: "" }, story.scene || {});
+    if (plan.travel) { s.came_from = plan.travel.from.name; s.where = plan.travel.to.name; s.heading_to = ""; }
+    else {
+      const m = text.match(/\b(?:arrived at|reached|entered|walked into|stepped into|ran into|went into|came to) (the )?([A-Z][\w']+(?: [A-Z][\w']+){0,3}|[a-z]+(?: [a-z]+)?)/);
+      const p = m && (mapPlace(m[0].replace(/^\S+ (at|into|to)? ?/, "")) || story.places.find((x) => stripThe(x.name) === stripThe((m[1] || "") + m[2])));
+      if (p && stripThe(p.name) !== stripThe(s.where)) { s.came_from = s.where; s.where = p.name; }
+    }
+    const here = story.characters.filter((c) => c !== mc && nameIn(c.name, text)).map((c) => c.name);
+    s.present = here.join(", ");
+    if (s.where) story.characters.forEach((c) => { if ((c === mc || here.includes(c.name)) && c.where !== s.where) { if (c.where) (c.changed = c.changed || {}).where = part; c.where = s.where; } });
+    story.scene = s;
+    // named places
+    const newPlaces = [];
+    for (const m of text.matchAll(/\b(?:in|at|to|into|from|toward|towards|near|inside|outside|reached|entered|across|through) (the )?([A-Z][a-z]+(?: (?:of )?[A-Z][a-z]+){0,3})/g)) {
+      const name = (m[1] || "") + m[2], first = m[2].split(" ")[0];
+      if (NOT_NAMES.test(first) || OWN_SKIP.has(first) || known(first) || placeNames.has(stripThe(name)) || newPlaces.some((x) => x.name === name)) continue;
+      if (newPlaces.length < 2) newPlaces.push({ name, details: "" });
+    }
+    if (s.where && !placeNames.has(stripThe(s.where)) && !newPlaces.some((x) => stripThe(x.name) === stripThe(s.where))) newPlaces.push({ name: s.where, details: "" });
+    if (newPlaces.length) story.places = mergeList(story.places, newPlaces);
+    // the story so far
+    turn.beat = (plan.outcome || sentencesOf(turn.paragraphs[0] || "")[0] || "").trim().slice(0, 160);
+    if (turn.beat) { let sum = ((story.summary || "") + " " + turn.beat.replace(/([^.!?])$/, "$1.")).trim(); while (sum.length > 1200 && sum.indexOf(". ") > 0) sum = sum.slice(sum.indexOf(". ") + 2); story.summary = sum; }
+    if (!story.title) story.title = String(story.premise || "").replace(/[.!?].*$/s, "").split(/\s+/).slice(0, 6).join(" ").replace(/[,;:]$/, "");
+    syncMap();
+    if (!busy) renderStory();
+    renderBible(); renderCharacters(); renderMapMeta(); persist();
+  }
+  async function writePartOwn(direction) {
+    const ctl = new AbortController();
+    busy = ctl;
+    setBusy(true);
+    stopSpeaking();
+    try {
+      const live = document.createElement("div");
+      live.className = "live";
+      if (direction) live.append(directionEl({ direction }));
+      const thinking = document.createElement("p");
+      thinking.className = "thinking";
+      let stage = "Reading the story so far...";
+      const t0 = Date.now(), showStage = () => { thinking.textContent = stage + " " + Math.round((Date.now() - t0) / 1000) + "s"; };
+      showStage();
+      const tick = setInterval(showStage, 1000);
+      live.append(thinking);
+      $("storyView").hidden = false;
+      $("storyView").append(live);
+      scrollDown();
+      let plan, paragraphs;
+      try {
+        plan = ownPlan(direction);
+        const n = prefs.paras, before = story.turns.length ? ownStoryText(1800) : "";
+        const text = before ? before + "\n\n" + plan.opening : plan.opening;
+        const joined = (t) => (plan.opening ? plan.opening + t : t.replace(/^\s+/, ""));
+        $("contHint").textContent = "Writing...";
+        const res = await ownGenerate({ card: ownCard(direction, plan), text, maxTokens: Math.min(700, n * 130 + 40), paragraphs: n,
+          temperature: 0.7 + prefs.drive / 100 * 0.3 }, {
+          signal: ctl.signal,
+          onText: (t) => { renderLiveParas(live, cleanParas(joined(t), n), direction); scrollDown(true); }
+        });
+        let ps = cleanParas(joined(res.text), n);
+        if (res.reason === "length" && ps.length) {   // stopped mid-sentence: end on the last full one
+          const last = ps[ps.length - 1], m = last.match(/^[\s\S]*[.!?…]["'”’)]*/);
+          if (m && m[0].length > 40) ps[ps.length - 1] = m[0]; else if (ps.length > 1) ps.pop();
+        }
+        paragraphs = dropRepeats(ownEnforceLooks(ps), new Set(sentencesOf(plan.opening || "").map(normSent))).paragraphs;
+      } finally { clearInterval(tick); live.remove(); }
+      if (!paragraphs.length) throw { code: "empty_completion" };
+      const turn = { direction: direction || "", paragraphs, verdict: "", note: "", outcome: plan.outcome || "" };
+      story.turns.push(turn);
+      story.updated = Date.now();
+      renderStory();
+      persist();
+      if (prefs.voice) speakTurn(story.turns.length - 1);
+      ownNotes(turn, plan);
+      return true;
+    } catch (e) {
+      const code = e && e.code;
+      if (code !== "cancelled") {
+        if (code === "empty_completion") showErr("The AI didn't write anything that time. Try again, or change your direction.");
+        else showErr("Something went wrong while writing" + (e && e.message ? " (" + String(e.message).slice(0, 120) + ")" : "") + ". Your direction is still in the box; try again.");
+      }
+      renderStory();
+      return false;
+    } finally {
+      busy = null;
+      setBusy(false);
+    }
+  }
+
   let notesPending = Promise.resolve(), notesBusy = false;
   async function writePart(direction) {
+    if (ownRunning()) return writePartOwn(direction);
     if (!sample) { showErr("Start the offline AI first: open Settings, then Offline AI, and press Download and start."); return false; }
     const ctl = new AbortController();
     busy = ctl;
@@ -1903,7 +2214,7 @@ progress[hidden] { display: none; }
   $("charFillBtn").addEventListener("click", async () => {
     const c = charOpen, btn = $("charFillBtn"), err = $("charErr");
     if (!c) return;
-    if (!sample) { err.textContent = "Start the offline AI first: Settings, then Offline AI."; return; }
+    if (!sample) { err.textContent = ownRunning() ? "Fill in with AI needs one of the chat models (Llama, Gemma or Hermes). The Original model only writes the story; type the details in yourself and it will use them." : "Start the offline AI first: Settings, then Offline AI."; return; }
     btn.disabled = true; btn.textContent = "Writing...";
     const prompt = [
       "Fill in the record for " + c.name + ", a character in the interactive story below. Reply with JSON only.",
@@ -2021,7 +2332,7 @@ progress[hidden] { display: none; }
   }
   async function generateMap() {
     $("mapErr").textContent = "";
-    if (!sample) { $("mapErr").textContent = "Start the offline AI first: Settings, then Offline AI."; return; }
+    if (!sample) { $("mapErr").textContent = ownRunning() ? "Designing the map needs one of the chat models (Llama, Gemma or Hermes). \"Draw the map\" works with any model." : "Start the offline AI first: Settings, then Offline AI."; return; }
     if (!story.premise) { $("mapErr").textContent = "Start a story first, so there's a world to map."; return; }
     if (!sample) { story.map = Object.assign(proceduralMap(), { seed: Math.floor(Math.random() * 1e9), atPart: story.turns.length }); persist(); $("mapEmpty").hidden = true; $("mapCanvas").hidden = false; renderMapMeta(); drawMap(); $("mapErr").textContent = "The offline AI isn't running, so this map was drawn from your story's places."; return; }
     const ctl = new AbortController(); mapBusy = ctl;
@@ -2399,6 +2710,11 @@ progress[hidden] { display: none; }
   // ---------- the offline AI: download once, then run on this device ----------
   const WEBLLM_URL = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.86/lib/index.js";
   const MODELS = [
+    // Story AI's own model, made from scratch (tools/train_storyai_original.ipynb). Runs on the processor, so it
+    // needs no graphics chip; the page feeds it the Characters and Map facts (see "writing with Story AI's own model").
+    { key: "original", name: "Original: Story AI's own, made from scratch", own: "Averontia/StoryAI-Original",
+      size: "About a 30 MB download.", fit: "Runs on any phone, no graphics chip needed. Simpler writing than the others; your Characters and Map pages give it the facts.",
+      pcFit: "Runs on any computer, no graphics chip needed. Simpler writing than the others; your Characters and Map pages give it the facts." },
     { key: "small", name: "Quick: Llama 3.2 1B", f16: "Llama-3.2-1B-Instruct-q4f16_1-MLC", f32: "Llama-3.2-1B-Instruct-q4f32_1-MLC",
       size: "About a 0.7 GB download.", fit: "Works on most recent iPhones. Simplest writing.", pcFit: "Runs on almost any computer. Simplest writing." },
     // Your own copy of Llama 1B with its habit of holding back on dark fiction removed (made with tools/make_storyai_model.ipynb).
@@ -2486,13 +2802,93 @@ progress[hidden] { display: none; }
       return " Using " + (est.usage / 1e9).toFixed(1) + " GB of storage on this device.";
     } catch (e) { return ""; }
   }
+  // ---------- Story AI's own model: runs in own-worker.js ----------
+  const OWN_CACHE = "storyai-own-v1";
+  let ownWorker = null, ownReady = false, ownInfo = null, ownJobId = 0;
+  const ownJobs = new Map();
+  function ownRunning() { return ownReady && !!ownWorker && !!(MODELS.find((x) => x.key === prefs.model) || {}).own; }
+  async function ownCached(m) {
+    const test = safeLS(() => localStorage.getItem("storyai.ownTestBase"), null);
+    try { const c = await caches.open(OWN_CACHE); return (await c.keys()).some((k) => (test ? k.url.startsWith(test) : k.url.includes("/" + m.own + "/resolve/")) && k.url.endsWith("/weights.bin")); }
+    catch (e) { return false; }
+  }
+  function stopOwn() { if (ownWorker) { try { ownWorker.terminate(); } catch (e) { /* gone */ } } ownWorker = null; ownReady = false; ownJobs.forEach((j) => j.reject({ code: "no_model" })); ownJobs.clear(); }
+  function ownOnMessage(e) {
+    const d = e.data, job = ownJobs.get(d.id);
+    if (!job) return;
+    if (d.type === "text") { if (job.onText) job.onText(d.text); }
+    else if (d.type === "done") { ownJobs.delete(d.id); if (d.error) job.reject({ code: "upstream_error", message: d.error }); else job.resolve(d); }
+  }
+  function ownGenerate(req, { onText, signal } = {}) {
+    return new Promise((resolve, reject) => {
+      if (!ownRunning()) return reject({ code: "no_model" });
+      if (signal && signal.aborted) return reject({ code: "cancelled" });
+      const id = ++ownJobId, w = ownWorker;
+      const onAbort = () => { try { w.postMessage({ type: "stop" }); } catch (e) { /* gone */ } };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      const done = () => { if (signal) signal.removeEventListener("abort", onAbort); };
+      ownJobs.set(id, { onText,
+        resolve: (d) => { done(); if (signal && signal.aborted) reject({ code: "cancelled", text: d.text }); else resolve(d); },
+        reject: (x) => { done(); reject(x); } });
+      w.postMessage(Object.assign({ type: "generate", id }, req));
+    });
+  }
+  async function loadOwn(m) {
+    loadingModel = true;
+    safeLS(() => localStorage.setItem(LOADING_KEY, m.key));
+    $("loadBtn").disabled = true; $("modelSel").disabled = true;
+    $("loadProg").hidden = false; $("loadProg").value = 0;
+    aiStatus("Getting ready...");
+    try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) { /* not offered here */ }
+    try {
+      // only one AI runs at a time, so the memory goes to the one in use
+      if (engine) { try { await engine.unload(); } catch (e) { /* already gone */ } engine = null; sample = null; }
+      if (llmWorker) { try { llmWorker.terminate(); } catch (e) { /* already gone */ } llmWorker = null; }
+      stopOwn();
+      const w = new Worker(new URL("own-worker.js", location.href), { type: "module" });
+      ownWorker = w;
+      const info = await new Promise((resolve, reject) => {
+        w.onmessage = (e) => {
+          const d = e.data;
+          if (d.type === "progress") { $("loadProg").value = d.progress || 0; aiStatus(d.text); }
+          else if (d.type === "ready") resolve(d.info);
+          else if (d.type === "error") reject(d);
+        };
+        w.onerror = (e) => reject({ code: "worker", message: (e && e.message) || "the AI's background helper didn't start" });
+        w.postMessage({ type: "load", repo: m.own, testBase: safeLS(() => localStorage.getItem("storyai.ownTestBase"), null) || undefined });
+      });
+      w.onmessage = ownOnMessage;
+      ownReady = true; ownInfo = info;
+      if (!info.mathOk || !info.encodeOk) console.warn("Story AI's own model: self-check found a difference", info);
+      prefs.model = m.key; savePrefs();
+      safeLS(() => localStorage.setItem(TOO_BIG_KEY, JSON.stringify(tooBig().filter((k) => k !== m.key))));
+      aiStatus("Ready. Story AI's own model (version " + info.version + ") is running on this device's processor, with no internet needed." +
+        (info.mathOk && info.encodeOk ? "" : " Its self-check found a difference, so it may write oddly: tell Claude.") + (await storageNote()), info.mathOk && info.encodeOk ? "ok" : "bad");
+      showBanner("");
+    } catch (e) {
+      console.error(e);
+      stopOwn();
+      aiStatus(e && e.code === "not_made" ? "This model hasn't been made yet. It's made with the notebook tools/train_storyai_original.ipynb; once that has uploaded it, press Download and start again."
+        : e && e.code === "offline" ? "This model isn't downloaded yet, and there's no internet. Connect to wifi once to download it."
+        : "Couldn't start the AI: " + String((e && e.message) || e).slice(0, 160), "bad");
+      showBanner("The offline AI isn't running yet.");
+    } finally {
+      loadingModel = false;
+      safeLS(() => localStorage.removeItem(LOADING_KEY));
+      $("loadProg").hidden = true; $("modelSel").disabled = false;
+      renderModelInfo();
+    }
+  }
+
   async function renderModelInfo() {
     const m = chosenModel();
     let cached = false;
-    try { if (gpuOk) { const lib = await loadLib(); cached = await lib.hasModelInCache(modelId(m), appConfig(lib)); } } catch (e) { /* offline before the library was saved */ }
+    if (m.own) cached = await ownCached(m);
+    else try { if (gpuOk) { const lib = await loadLib(); cached = await lib.hasModelInCache(modelId(m), appConfig(lib)); } } catch (e) { /* offline before the library was saved */ }
+    const running = m.own ? ownRunning() && prefs.model === m.key : engine && prefs.model === m.key;
     $("modelInfo").textContent = (isPhone ? m.fit : m.pcFit) + " " + (cached ? "Already downloaded." : m.size);
-    $("loadBtn").textContent = engine && prefs.model === m.key ? "Running" : cached ? "Start" : "Download and start";
-    $("loadBtn").disabled = loadingModel || !gpuOk || (engine && prefs.model === m.key);
+    $("loadBtn").textContent = running ? "Running" : cached ? "Start" : "Download and start";
+    $("loadBtn").disabled = loadingModel || (!m.own && !gpuOk) || !!running;
     $("deleteModelBtn").hidden = !cached;
     return cached;
   }
@@ -2508,6 +2904,7 @@ progress[hidden] { display: none; }
     const restart = !!(opts && opts.restart === true);
     if (restart) { const used = MODELS.find((x) => x.key === prefs.model); if (used) $("modelSel").value = used.key; }
     const m = chosenModel();
+    if (m.own) { if (!(ownRunning() && prefs.model === m.key)) await loadOwn(m); else renderModelInfo(); return; }
     // Starting a model that is already running would shut down the copy in use mid-story (seen in testing:
     // the auto-start and a Start press both landed, and the next call failed with "already been disposed").
     if (!restart && engine && prefs.model === m.key) { renderModelInfo(); return; }
@@ -2528,6 +2925,7 @@ progress[hidden] { display: none; }
       const lib = await loadLib();
       if (engine) { try { await engine.unload(); } catch (e) { /* already gone */ } engine = null; sample = null; }
       if (llmWorker) { try { llmWorker.terminate(); } catch (e) { /* already gone */ } llmWorker = null; }   // a fresh worker gets a fresh GPU device
+      stopOwn();   // only one AI at a time
       const id = modelId(m);
       const cfg = { appConfig: appConfig(lib), initProgressCallback: (p) => {
         $("loadProg").value = p.progress || 0;
@@ -2563,6 +2961,16 @@ progress[hidden] { display: none; }
   async function deleteModel() {
     const m = chosenModel();
     if (!(await confirmBox("Delete the downloaded " + m.name.split(": ")[1] + " model? You'd need wifi to download it again."))) return;
+    if (m.own) {
+      try {
+        if (ownRunning() && prefs.model === m.key) { stopOwn(); showBanner("The offline AI isn't running yet."); }
+        const c = await caches.open(OWN_CACHE);
+        for (const k of await c.keys()) if (k.url.includes("/" + m.own + "/") || k.url.includes("/latest/" + m.own)) await c.delete(k);
+        aiStatus("Deleted." + (await storageNote()));
+      } catch (e) { aiStatus("Couldn't delete it: " + String((e && e.message) || e).slice(0, 120), "bad"); }
+      renderModelInfo();
+      return;
+    }
     try {
       if (engine && prefs.model === m.key) { try { await engine.unload(); } catch (e) { /* already gone */ } engine = null; sample = null; showBanner("The offline AI isn't running yet."); }
       const lib = await loadLib(); await lib.deleteModelAllInfoInCache(modelId(m), appConfig(lib));
@@ -2585,13 +2993,13 @@ progress[hidden] { display: none; }
   showBanner("The offline AI isn't running yet.");
 
   (async () => {
-    if (!(await checkGPU())) {
-      aiStatus(cantRunText(), "bad");
-      showBanner(isPhone ? "This browser can't run the offline AI." : browserName + " has the offline AI's graphics access switched off. Open Settings, then Offline AI, for how to fix it.");
-      $("loadBtn").disabled = true;
+    const gpu = await checkGPU();
+    const cached = await renderModelInfo();
+    if (!gpu && !chosenModel().own) {
+      aiStatus(cantRunText() + "\n\nStory AI's own model (\"Original\" at the top of the list) doesn't need the graphics chip.", "bad");
+      showBanner(isPhone ? "This browser can't run the chat AI models. Story AI's own model works: open Settings, then Offline AI." : browserName + " has the offline AI's graphics access switched off. Open Settings, then Offline AI, for how to fix it, or use Story AI's own model, which doesn't need it.");
       return;
     }
-    const cached = await renderModelInfo();
     if (crashedKey) {
       const big = MODELS.find((m) => m.key === crashedKey);
       aiStatus("The page closed while starting " + (big ? big.name.split(": ")[1] : "the AI") + ". " +

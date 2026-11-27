@@ -1,8 +1,8 @@
 // Keeps Story AI's own files on the device so it opens with no internet.
 // The AI model itself is stored separately by the AI library the first time it downloads.
-const CACHE = "story-ai-v13";
+const CACHE = "story-ai-v14";
 const LIB = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.86/lib/index.js";
-const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./llm-worker.js", "./icon-180.png", "./icon-192.png", "./icon-512.png", LIB];
+const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./llm-worker.js", "./own-worker.js", "./own-ai.js", "./icon-180.png", "./icon-192.png", "./icon-512.png", LIB];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
